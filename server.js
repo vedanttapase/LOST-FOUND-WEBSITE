@@ -1,101 +1,108 @@
 const express = require('express');
 const cors = require('cors');
 const multer = require('multer');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
 const path = require('path');
 const fs = require('fs');
 
 const app = express();
-const PORT = 3001;
+const SECRET_KEY = "LOST_FIND_SECURE_KEY_2026"; 
 
-// 1. CREATE UPLOADS FOLDER IF IT DOESN'T EXIST
+app.use(cors());
+app.use(express.json());
+
+// Create uploads folder if it doesn't exist
 const uploadDir = './uploads';
 if (!fs.existsSync(uploadDir)){
     fs.mkdirSync(uploadDir);
 }
+app.use('/uploads', express.static('uploads'));
 
-// 2. MIDDLEWARE
-app.use(cors()); // Crucial for frontend-backend communication
-app.use(express.json()); // To parse JSON bodies
-app.use('/uploads', express.static('uploads')); // Makes the images accessible via URL
+// Mock Databases (Resets when server restarts)
+let users = [];
+let items = [];
 
-// 3. STORAGE CONFIGURATION FOR IMAGES
+// MULTER CONFIG
 const storage = multer.diskStorage({
-    destination: (req, file, cb) => {
-        cb(null, 'uploads/');
-    },
-    filename: (req, file, cb) => {
-        // Saves file as "timestamp-filename" (e.g., 162548239-phone.jpg)
-        cb(null, Date.now() + '-' + file.originalname);
-    }
+    destination: (req, file, cb) => cb(null, 'uploads/'),
+    filename: (req, file, cb) => cb(null, Date.now() + path.extname(file.originalname))
 });
-const upload = multer({ storage: storage });
+const upload = multer({ storage });
 
-// 4. TEMPORARY DATABASE (Resets when server restarts)
-let lostItems = [
-    {
-        id: 1,
-        name: "Blue Wallet",
-        type: "Personal",
-        description: "Leather wallet with some cards inside.",
-        location: "Central Park",
-        contact_email: "test@example.com",
-        photo: null,
-        status: "lost",
-        date_reported: new Date()
-    }
-];
+// --- AUTH ROUTES ---
 
-// 5. API ROUTES
-
-// Get all items
-app.get('/api/items', (req, res) => {
-    res.json(lostItems);
-});
-
-// Get a single item by ID
-app.get('/api/items/:id', (req, res) => {
-    const item = lostItems.find(i => i.id === parseInt(req.params.id));
-    if (!item) return res.status(404).json({ message: "Item not found" });
-    res.json(item);
-});
-
-// Post a new lost item (supports photo upload)
-app.post('/api/items', upload.single('photo'), (req, res) => {
-    const { name, type, description, location, contact_email } = req.body;
+app.post('/api/register', async (req, res) => {
+    const { name, email, password } = req.body;
+    if (users.find(u => u.email === email)) return res.status(400).json({ error: "User already exists" });
     
-    const newItem = {
-        id: lostItems.length + 1,
-        name,
-        type,
-        description,
-        location,
-        contact_email,
-        // If a file was uploaded, create a full URL for it
-        photo: req.file ? `http://localhost:${PORT}/uploads/${req.file.filename}` : null,
-        status: "lost",
-        date_reported: new Date()
-    };
-
-    lostItems.push(newItem);
-    res.status(201).json(newItem);
+    const hashedPassword = await bcrypt.hash(password, 10);
+    const newUser = { id: Date.now(), name, email, password: hashedPassword };
+    users.push(newUser);
+    res.json({ message: "Registered successfully" });
 });
 
-// Mark an item as found
-app.put('/api/items/:id/found', (req, res) => {
-    const item = lostItems.find(i => i.id === parseInt(req.params.id));
-    if (item) {
-        item.status = 'found';
-        res.json(item);
-    } else {
-        res.status(404).json({ message: "Item not found" });
-    }
+app.post('/api/login', async (req, res) => {
+    const { email, password } = req.body;
+    const user = users.find(u => u.email === email);
+    if (!user) return res.status(400).json({ error: "User not found" });
+
+    const isMatch = await bcrypt.compare(password, user.password);
+    if (!isMatch) return res.status(400).json({ error: "Invalid password" });
+
+    const token = jwt.sign({ userId: user.id, userName: user.name }, SECRET_KEY, { expiresIn: '24h' });
+    res.json({ token, userId: user.id, userName: user.name, email: user.email });
 });
 
-// 6. START SERVER
-app.listen(PORT, () => {
-    console.log(`
-    ✅ Backend is running!
-    📡 URL: http://localhost:${PORT}
-    📂 Images stored in: /uploads
-    `);
+// --- ITEM ROUTES ---
+
+app.get('/api/items', (req, res) => res.json(items));
+
+app.post('/api/items', upload.single('photo'), (req, res) => {
+    const token = req.headers['authorization'];
+    if (!token) return res.status(401).json({ error: "No token provided" });
+
+    try {
+        const decoded = jwt.verify(token, SECRET_KEY);
+        const newItem = {
+            id: Date.now(),
+            userId: decoded.userId,
+            name: req.body.name,
+            type: req.body.type,
+            description: req.body.description,
+            location: req.body.location,
+            contact_phone: req.body.contact_phone,
+            contact_name: req.body.contact_name,
+            photo: req.file ? `http://localhost:3001/uploads/${req.file.filename}` : null
+        };
+        items.push(newItem);
+        res.json(newItem);
+    } catch (err) { res.status(401).json({ error: "Invalid Session" }); }
+});
+
+app.delete('/api/items/:id', (req, res) => {
+    const token = req.headers['authorization'];
+    if (!token) return res.status(401).json({ error: "Unauthorized" });
+
+    try {
+        const decoded = jwt.verify(token, SECRET_KEY);
+        const itemIndex = items.findIndex(i => i.id == req.params.id);
+
+        if (itemIndex === -1) return res.status(404).json({ error: "Item not found" });
+
+        // Security check
+        if (items[itemIndex].userId !== decoded.userId) {
+            return res.status(403).json({ error: "Forbidden: You are not the owner" });
+        }
+
+        items.splice(itemIndex, 1);
+        res.json({ message: "Item deleted" });
+    } catch (err) { res.status(401).json({ error: "Auth failed" }); }
+});
+
+app.listen(3001, () => {
+    console.log('-----------------------------------');
+    console.log('Server running on http://localhost:3001');
+    console.log('Press Ctrl + C to stop the server');
+    console.log('-----------------------------------');
 });
